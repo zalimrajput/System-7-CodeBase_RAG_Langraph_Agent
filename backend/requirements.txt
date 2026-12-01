@@ -1,0 +1,37 @@
+# Codebase-RAG-LangGraph-Agent — backend dependencies
+# Install with: cd backend && pip install -r requirements.txt
+
+# --- API ---
+fastapi>=0.115
+uvicorn[standard]>=0.34
+
+# --- Database ---
+psycopg2-binary>=2.9
+SQLAlchemy>=2.0
+alembic>=1.14
+# Python helper used by the Alembic migration for the `vector` column type
+pgvector>=0.3
+numpy>=1.26
+
+# --- Agent orchestration ---
+langgraph>=0.6
+langchain-core>=0.3
+
+# --- LLM / embeddings (Gemini) ---
+google-genai>=1.0
+tree-sitter-language-pack>=1.0
+
+# --- Cross-encoder reranking (pulls in torch) ---
+# Optional at runtime: without it the reranker keeps its deterministic blend.
+sentence-transformers>=3.0
+
+# --- Auth (Supabase JWT verification) ---
+PyJWT>=2.8
+cryptography>=42  # ES256/RS256 verification against Supabase JWKS
+
+# --- GitHub integration ---
+requests>=2.32
+
+# --- Config ---
+python-dotenv>=1.0
+pydantic>=2.0

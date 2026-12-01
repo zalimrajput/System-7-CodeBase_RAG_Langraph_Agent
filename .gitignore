@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+backend/venv/
+.venv/
+venv/
+
+# Secrets and credentials
+.env
+.env.*
+!.env.example
+.env.local.example
+*.pem
+
+# Local scratch output from ad-hoc agent runs
+backend/draft*.txt
+
+# Metadata of the Create Next App scaffold repository that preceded the monorepo
+frontend/scaffold-git-backup/
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+build/
+*.tsbuildinfo
+
+# OS / editor
+.DS_Store
+Thumbs.db
