@@ -24,7 +24,7 @@ Next.js UI ──► FastAPI ──► intent detection ──┬─► direct D
                                                     └─► messages / agent_runs / agent_checkpoints
                      │
                      └─► Supabase PostgreSQL + pgvector (code_chunks.embedding)
-                     └─► GitHub App / OAuth (repository import)
+                     └─► GitHub (per-user OAuth token, read-only GETs)
 ```
 
 ## Repository layout
@@ -67,7 +67,9 @@ Codebase-RAG-LangGraph-Agent/
 - Python 3.11+
 - Node.js 18+
 - A Supabase project (PostgreSQL + pgvector)
-- A GitHub App (for repository access) and/or GitHub OAuth App
+- A GitHub OAuth App (sign-in plus the `repo` scope for reading each user's repositories)
+- Optional: a GitHub App, only for a single-user/local deployment that sets
+  `GITHUB_ALLOW_INSTALLATION_FALLBACK=1`
 
 ## 1. Database
 
@@ -85,7 +87,9 @@ alembic downgrade -1       # roll back one revision
 
 Alembic reads `DATABASE_URL` from the process environment or `backend/.env`; no database
 credential is stored in `alembic.ini`. After upgrading to `20240104_code_structure`, re-index
-existing repositories so their code maps are populated.
+existing repositories so their code maps are populated. `20240105_repositories_per_user`
+replaces the global unique index on `github_repo_id` with a unique `(user_id, github_repo_id)`,
+so the same GitHub repository can be imported independently by different users.
 
 | Table | Purpose |
 |-------|---------|
@@ -189,12 +193,12 @@ OPENROUTER_MODEL=openrouter/free
 # RERANK_MODEL=cross-encoder/ms-marco-MiniLM-L-6-v2
 # RERANK_MAX_CHARS=2000
 
-# GitHub OAuth App
+# GitHub OAuth App (backend session flow; the UI signs in through Supabase)
 GITHUB_CLIENT_ID=...
 GITHUB_CLIENT_SECRET=...
 GITHUB_REDIRECT_URI=http://localhost:8000/api/auth/github/callback
 
-# GitHub App (repository access)
+# GitHub App — optional, only for a single-user/local installation fallback
 GITHUB_APP_ID=...
 GITHUB_INSTALLATION_ID=...
 GITHUB_PRIVATE_KEY_PATH=./your-app.private-key.pem
@@ -217,17 +221,18 @@ Two GitHub integrations are configured separately, and each has its own callback
 
 | Integration | Where it is configured | Callback URL |
 | --- | --- | --- |
-| GitHub App (repository access) | GitHub → App settings → **Identifying and authorizing users** | `http://localhost:8000/api/auth/github/callback` |
-| OAuth App for Supabase sign-in | Supabase → **Authentication → Providers → GitHub**, plus that OAuth App's settings | `https://<project-ref>.supabase.co/auth/v1/callback` |
+| OAuth App for sign-in and per-user reads (required) | Supabase → **Authentication → Providers → GitHub**, plus that OAuth App's settings | `https://<project-ref>.supabase.co/auth/v1/callback` |
+| GitHub App (optional installation fallback) | GitHub → App settings → **Identifying and authorizing users** | `http://localhost:8000/api/auth/github/callback` |
 
 The GitHub App's callback must match `GITHUB_REDIRECT_URI` **exactly**. In particular it is
 `/api/auth/github/callback`, not `/api/github/callback` — the latter does not exist and the
 OAuth login flow returns 404. Do not put the Supabase callback on the GitHub App; that URL
 belongs to the OAuth App whose Client ID/Secret you paste into Supabase.
 
-Give the GitHub App read access to **Contents**, **Metadata** and **Commit statuses**. The
-Supabase OAuth App needs `read:user user:email`, and the app requests `repo` at sign-in so the
-backend can list and index that user's own private repositories. In Supabase, also set
+The Supabase OAuth App needs `read:user user:email`; the frontend also requests `repo` at
+sign-in so the backend can list and index that user's own private repositories. If you do use
+the optional GitHub App fallback, give it read access to **Contents**, **Metadata** and
+**Commit statuses**. In Supabase, also set
 **Authentication → URL Configuration → Site URL** to `FRONTEND_URL` and add
 `http://localhost:3000/**` to **Redirect URLs**.
 
@@ -290,7 +295,7 @@ curl -H "Authorization: Bearer <token>" http://localhost:8000/api/repos
 | `POST` | `/api/repos/sync` | Import the caller's own GitHub repositories (403 without a personal token) |
 | `GET` | `/api/repos` | List the caller's repositories (+ chunk counts) |
 | `GET` | `/api/repos/{id}` | Repository details, latest ingestion job, chunk count |
-| `POST` | `/api/repos/{id}/index` | Start indexing in the background |
+| `POST` | `/api/repos/{id}/index` | Start indexing in the background (403 without a personal token) |
 | `POST` | `/api/conversations` | Create a conversation |
 | `GET` | `/api/conversations` | List the caller's conversations |
 | `GET` | `/api/conversations/{id}/messages` | Conversation history |
@@ -335,7 +340,9 @@ The UI uses `supabase.auth.signInWithOAuth({ provider: "github" })` (PKCE flow) 
 resulting Supabase access token to the backend, which verifies it against Supabase's JWKS.
 Access tokens are refreshed automatically and retried once on `401`. If a refresh fails, the
 local session is cleared and the UI returns to the GitHub sign-in prompt; repository indexes
-remain in the database.
+remain in the database. GitHub failures are separate from session expiry: `401`/`403`
+responses marked `X-GitHub-Reconnect: 1` keep the session and show a **Reconnect GitHub**
+banner instead, because only a fresh GitHub authorization can fix missing or revoked access.
 
 Usage: **Sign in with GitHub** → **Sync** repositories → pick one → **Index repository**
 (watch progress) → ask questions. Each answer lists the source chunks it was grounded in.
