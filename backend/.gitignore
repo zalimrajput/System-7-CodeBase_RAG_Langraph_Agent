@@ -1,2 +1,4 @@
 .env
 *.pem
+# Encrypted GitHub tokens; the key alone can decrypt them, keep it secret
+github_encryption_key.txt

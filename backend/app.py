@@ -7,7 +7,7 @@ migration in ``migrations/versions/20240101_initial_tables.py``.
 Schema summary (do not change these names without a migration):
 
     profiles            (id, username, full_name, role, avatar_url, ...)
-    github_accounts     (id, user_id, github_user_id, github_username, access_token, ...)
+    github_accounts     (id, user_id, github_user_id, github_username, access_token_encrypted, ...)
     repositories        (id, user_id, github_repo_id, name, owner, url, default_branch, indexed_commit_sha)
     repository_files    (id, repo_id, file_path, language, file_size, last_commit_sha, ...)
     code_chunks         (id, repo_id, file_id, chunk_index, line_number, content, embedding vector(768))
@@ -35,6 +35,8 @@ from typing import Any, Iterable, Optional
 import psycopg2
 import psycopg2.extras
 from dotenv import load_dotenv
+
+from crypto import decrypt_blob, encrypt_blob, is_encrypted
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 load_dotenv(os.path.join(BASE_DIR, ".env"))
@@ -209,29 +211,43 @@ def upsert_github_account(
             UPDATE github_accounts SET
                 github_user_id   = %s,
                 github_username  = %s,
-                access_token     = %s,
-                refresh_token    = %s,
+                access_token_encrypted = %s,
+                refresh_token_encrypted = %s,
                 expires_at       = %s,
                 connected_at     = NOW()
             WHERE user_id = %s
             RETURNING *
         """
-        params = (github_user_id, github_username, access_token, refresh_token, expires_at, user_id)
+        params = (github_user_id, github_username, encrypt_blob(access_token), encrypt_blob(refresh_token), expires_at, user_id)
     else:
         sql = """
             INSERT INTO github_accounts
-                (user_id, github_user_id, github_username, access_token, refresh_token, expires_at)
+                (user_id, github_user_id, github_username, access_token_encrypted, refresh_token_encrypted, expires_at)
             VALUES (%s, %s, %s, %s, %s, %s)
             RETURNING *
         """
-        params = (user_id, github_user_id, github_username, access_token, refresh_token, expires_at)
+        params = (user_id, github_user_id, github_username, encrypt_blob(access_token), encrypt_blob(refresh_token), expires_at)
     row = fetch_one(sql, params)
     assert row is not None
     return row
 
 
 def get_github_account(user_id: str) -> Optional[dict[str, Any]]:
-    return fetch_one("SELECT * FROM github_accounts WHERE user_id = %s", (user_id,))
+    row = fetch_one("SELECT * FROM github_accounts WHERE user_id = %s", (user_id,))
+    if row is None:
+        return None
+
+    for token_name in ("access_token", "refresh_token"):
+        encrypted_name = f"{token_name}_encrypted"
+        stored = row.pop(encrypted_name, None)
+        if stored is None:
+            stored = row.get(token_name)
+        if is_encrypted(stored):
+            plaintext = decrypt_blob(stored)
+            row[token_name] = plaintext.decode("utf-8") if plaintext else None
+        elif encrypted_name in row or token_name not in row:
+            row[token_name] = stored
+    return row
 
 
 def adopt_github_account(
@@ -239,6 +255,7 @@ def adopt_github_account(
     github_user_id: int,
     github_username: Optional[str],
     access_token: str,
+    refresh_token: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Attach a GitHub account to ``user_id``, merging any legacy profile.
 
@@ -286,16 +303,23 @@ def adopt_github_account(
         cur.execute(
             """
             INSERT INTO github_accounts
-                (user_id, github_user_id, github_username, access_token, refresh_token, expires_at)
-            VALUES (%s, %s, %s, %s, NULL, NULL)
+                (user_id, github_user_id, github_username, access_token_encrypted, refresh_token_encrypted, expires_at)
+            VALUES (%s, %s, %s, %s, %s, NULL)
             ON CONFLICT (github_user_id) DO UPDATE SET
-                access_token    = EXCLUDED.access_token,
+                access_token_encrypted = EXCLUDED.access_token_encrypted,
+                refresh_token_encrypted = EXCLUDED.refresh_token_encrypted,
                 github_username = EXCLUDED.github_username,
                 connected_at    = NOW()
             WHERE github_accounts.user_id = EXCLUDED.user_id
             RETURNING *
             """,
-            (user_id, github_user_id, github_username, access_token),
+            (
+                user_id,
+                github_user_id,
+                github_username,
+                encrypt_blob(access_token),
+                encrypt_blob(refresh_token),
+            ),
         )
         row = cur.fetchone()
         return dict(row) if row else None

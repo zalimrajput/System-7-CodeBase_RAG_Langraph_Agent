@@ -426,7 +426,7 @@ def index_repository(repo_id: str, job_id: Optional[str] = None) -> dict[str, in
             if repo.get("user_id")
             else None
         )
-        token = (account or {}).get("access_token") or None
+        token = (account or {}).get("access_token") or None  # decrypted in get_github_account()
         head_sha = gh.get_head_sha(owner, name, branch, token=token)
         tree = gh.get_tree(owner, name, head_sha or branch, token=token)
 

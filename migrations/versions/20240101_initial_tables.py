@@ -39,6 +39,8 @@ def upgrade() -> None:
         sa.Column('user_id', sa.UUID(), sa.ForeignKey('profiles.id', ondelete='CASCADE'), nullable=False),
         sa.Column('github_user_id', sa.BigInteger(), unique=True, nullable=True),
         sa.Column('github_username', sa.String(255), nullable=True),
+        # This is the legacy schema; revision 20240106 encrypts these values
+        # into dedicated columns and removes the plaintext columns.
         sa.Column('access_token', sa.Text(), nullable=True),
         sa.Column('refresh_token', sa.Text(), nullable=True),
         sa.Column('expires_at', sa.TIMESTAMP(timezone=True), nullable=True),

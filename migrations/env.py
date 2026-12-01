@@ -13,6 +13,12 @@ from sqlalchemy import engine_from_config, pool
 from dotenv import load_dotenv
 
 config = context.config
+# env.py lives in migrations/; revision files live in migrations/versions/.
+# Keep those paths aligned with alembic.ini so Alembic can load the environment
+# and discover the revision graph.
+config.set_main_option(
+    "version_locations", str(Path(__file__).resolve().parent / "versions")
+)
 load_dotenv(Path(__file__).resolve().parents[1] / "backend" / ".env")
 
 if config.config_file_name is not None:

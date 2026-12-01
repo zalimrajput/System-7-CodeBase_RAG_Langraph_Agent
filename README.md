@@ -39,7 +39,8 @@ Codebase-RAG-LangGraph-Agent/
 │       ├── 20240102_profiles_drop_auth_fk.py
 │       ├── 20240103_rls_policies.py      # RLS policies for the user-owned tables
 │       ├── 20240104_code_structure.py    # parsed code map on repository_files
-│       └── 20240105_repositories_per_user.py  # unique (user_id, github_repo_id)
+│       ├── 20240105_repositories_per_user.py  # unique (user_id, github_repo_id)
+│       └── 20240106_tokens_encrypted.py  # encrypt stored GitHub OAuth tokens
 ├── backend/
 │   ├── .env                     # DATABASE_URL, Gemini + GitHub credentials
 │   ├── requirements.txt
@@ -90,6 +91,13 @@ credential is stored in `alembic.ini`. After upgrading to `20240104_code_structu
 existing repositories so their code maps are populated. `20240105_repositories_per_user`
 replaces the global unique index on `github_repo_id` with a unique `(user_id, github_repo_id)`,
 so the same GitHub repository can be imported independently by different users.
+
+`20240106_tokens_encrypted` encrypts stored GitHub OAuth tokens with Fernet and removes the
+plaintext columns after backfilling. Before applying it to an existing database, back up the
+database and configure a persistent `GITHUB_ENCRYPTION_KEY` for both migration and backend
+processes. Keep the key outside source control and retain it securely; losing or changing it
+makes stored tokens unreadable. Local development can use the ignored
+`backend/github_encryption_key.txt` fallback, but deployments should use a secret manager.
 
 | Table | Purpose |
 |-------|---------|
@@ -389,7 +397,8 @@ or cross-file relationships is routed to the LangGraph agent below. The chosen
 intent is stored in an `intent` checkpoint, so direct answers are auditable in
 `agent_runs` / `agent_checkpoints` just like agent runs.
 
-At query time `question_plan.py` turns the question into one structured plan: its type
+The outer `intent_router` chooses **direct database lookup vs. LangGraph**. Inside
+LangGraph, `question_plan.py` turns the question into one structured plan: its type
 (overview, listing, file, symbol, flow or concept), the files and folders it names, the
 symbols it names resolved to the exact Tree-sitter `start_line`/`end_line` span, the
 required evidence, and the relationships (callers, callees, imports, routes) that must be
