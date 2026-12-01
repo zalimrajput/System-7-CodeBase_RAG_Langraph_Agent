@@ -25,6 +25,13 @@ if config.config_file_name is not None:
 env_url = os.getenv("DATABASE_URL")
 if not env_url:
     raise RuntimeError("DATABASE_URL must be set or configured in backend/.env")
+# SQLAlchemy 2.1 resolves bare ``postgresql://`` to psycopg 3, but this project
+# (and its requirements) uses psycopg2. Pin the dialect so migrations run with
+# the installed driver instead of failing on a missing psycopg module.
+if env_url.startswith("postgresql://"):
+    env_url = "postgresql+psycopg2://" + env_url[len("postgresql://") :]
+else:
+    env_url = env_url.replace("postgresql+psycopg://", "postgresql+psycopg2://")
 config.set_main_option("sqlalchemy.url", env_url.replace("%", "%%"))
 
 target_metadata = None

@@ -418,8 +418,17 @@ def index_repository(repo_id: str, job_id: Optional[str] = None) -> dict[str, in
 
         owner, name = repo["owner"], repo["name"]
         branch = repo.get("default_branch") or "main"
-        head_sha = gh.get_head_sha(owner, name, branch)
-        tree = gh.get_tree(owner, name, head_sha or branch)
+        # Read the repository with the owner's own token so each account indexes
+        # its own repositories (including private ones) without the shared app
+        # installation. All GitHub calls below are read-only GETs.
+        account = (
+            db.get_github_account(str(repo["user_id"]))
+            if repo.get("user_id")
+            else None
+        )
+        token = (account or {}).get("access_token") or None
+        head_sha = gh.get_head_sha(owner, name, branch, token=token)
+        tree = gh.get_tree(owner, name, head_sha or branch, token=token)
 
         excluded: dict[str, dict[str, Any]] = {}
         eligible_files = []
@@ -464,7 +473,7 @@ def index_repository(repo_id: str, job_id: Optional[str] = None) -> dict[str, in
         for idx, item in enumerate(candidates, start=1):
             path = item["path"]
             content = gh.get_file_content(
-                owner, name, path, head_sha, blob_sha=item.get("sha")
+                owner, name, path, head_sha, blob_sha=item.get("sha"), token=token
             )
             if content is None:
                 _record_exclusion(excluded, "github_content_unavailable", path)
@@ -538,9 +547,9 @@ def index_repository(repo_id: str, job_id: Optional[str] = None) -> dict[str, in
         # Baseline repo metadata.
         if head_sha:
             db.set_indexed_commit(repo_id, head_sha)
-        for b in gh.list_branches(owner, name):
+        for b in gh.list_branches(owner, name, token=token):
             db.upsert_branch(repo_id, b["name"], b["sha"], b["name"] == branch)
-        for c in gh.list_commits(owner, name, head_sha, limit=20):
+        for c in gh.list_commits(owner, name, head_sha, limit=20, token=token):
             db.upsert_commit(
                 repo_id,
                 c["commit_sha"],

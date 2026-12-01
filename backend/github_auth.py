@@ -8,6 +8,15 @@ Two distinct credentials are used by this project:
 * GitHub App credentials (GITHUB_APP_ID / GITHUB_INSTALLATION_ID / private key) —
   give an installation token that can read the repositories the app was
   installed on, without depending on a user session.
+
+Per-user repository access uses the OAuth token, so each account sees and
+indexes its own repositories. The installation token remains only as a
+fallback for accounts that have no stored OAuth token (e.g. Supabase-only
+logins).
+
+Every repository call in this module is a ``GET``: indexing is strictly
+read-only and never creates, edits or deletes anything in the user's
+repository. Keep it that way when adding helpers.
 """
 
 from __future__ import annotations
@@ -143,11 +152,21 @@ def get_installation_token() -> str:
     return data["token"]
 
 
-def _gh_get(path: str, params: Optional[dict[str, Any]] = None) -> Any:
+def _gh_get(
+    path: str,
+    params: Optional[dict[str, Any]] = None,
+    token: Optional[str] = None,
+) -> Any:
+    """Read-only GitHub API call.
+
+    ``token`` is the acting user's OAuth access token; without it the shared
+    installation token is used. Read-only by construction: this is the only
+    request helper in the module and it only ever issues ``GET``.
+    """
     resp = requests.get(
         f"{GITHUB_API}{path}",
         headers={
-            "Authorization": f"Bearer {get_installation_token()}",
+            "Authorization": f"Bearer {token or get_installation_token()}",
             "Accept": "application/vnd.github+json",
             "X-GitHub-Api-Version": "2022-11-28",
         },
@@ -164,6 +183,19 @@ def _gh_get(path: str, params: Optional[dict[str, Any]] = None) -> Any:
 # ─────────────────────────────── repositories ─────────────────────────────
 
 
+def _repo_summary(repo: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "github_repo_id": repo["id"],
+        "name": repo["name"],
+        "owner": repo["owner"]["login"],
+        "url": repo["html_url"],
+        "default_branch": repo["default_branch"],
+        "private": repo["private"],
+        "description": repo.get("description"),
+        "language": repo.get("language"),
+    }
+
+
 def list_installation_repositories() -> list[dict[str, Any]]:
     """All repositories this GitHub App installation can read."""
     repos: list[dict[str, Any]] = []
@@ -178,30 +210,56 @@ def list_installation_repositories() -> list[dict[str, Any]]:
             break
         page += 1
 
-    return [
-        {
-            "github_repo_id": r["id"],
-            "name": r["name"],
-            "owner": r["owner"]["login"],
-            "url": r["html_url"],
-            "default_branch": r["default_branch"],
-            "private": r["private"],
-            "description": r.get("description"),
-            "language": r.get("language"),
-        }
-        for r in repos
-    ]
+    return [_repo_summary(r) for r in repos]
 
 
-def get_repository(owner: str, repo: str) -> Optional[dict[str, Any]]:
-    return _gh_get(f"/repos/{owner}/{repo}")
+def list_user_repositories(user_token: str) -> list[dict[str, Any]]:
+    """Repositories the *signed-in user owns*, read with their own token.
+
+    ``affiliation=owner`` excludes repositories someone else owns that this user
+    merely collaborates on, so the list matches the user's own GitHub projects
+    (private ones included via the ``repo`` OAuth scope).
+    """
+    repos: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        batch = _gh_get(
+            "/user/repos",
+            {
+                "affiliation": "owner",
+                "per_page": 100,
+                "page": page,
+                "sort": "updated",
+            },
+            token=user_token,
+        )
+        if not batch:
+            break
+        repos.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+
+    return [_repo_summary(r) for r in repos]
 
 
-def list_branches(owner: str, repo: str) -> list[dict[str, Any]]:
+def get_repository(
+    owner: str, repo: str, token: Optional[str] = None
+) -> Optional[dict[str, Any]]:
+    return _gh_get(f"/repos/{owner}/{repo}", token=token)
+
+
+def list_branches(
+    owner: str, repo: str, token: Optional[str] = None
+) -> list[dict[str, Any]]:
     branches: list[dict[str, Any]] = []
     page = 1
     while True:
-        data = _gh_get(f"/repos/{owner}/{repo}/branches", {"per_page": 100, "page": page})
+        data = _gh_get(
+            f"/repos/{owner}/{repo}/branches",
+            {"per_page": 100, "page": page},
+            token=token,
+        )
         if not data:
             break
         branches.extend(data)
@@ -211,11 +269,17 @@ def list_branches(owner: str, repo: str) -> list[dict[str, Any]]:
     return [{"name": b["name"], "sha": b["commit"]["sha"]} for b in branches]
 
 
-def list_commits(owner: str, repo: str, sha: Optional[str] = None, limit: int = 30) -> list[dict[str, Any]]:
+def list_commits(
+    owner: str,
+    repo: str,
+    sha: Optional[str] = None,
+    limit: int = 30,
+    token: Optional[str] = None,
+) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"per_page": min(limit, 100)}
     if sha:
         params["sha"] = sha
-    data = _gh_get(f"/repos/{owner}/{repo}/commits", params) or []
+    data = _gh_get(f"/repos/{owner}/{repo}/commits", params, token=token) or []
     return [
         {
             "commit_sha": c["sha"],
@@ -230,9 +294,15 @@ def list_commits(owner: str, repo: str, sha: Optional[str] = None, limit: int = 
 # ──────────────────────────────── file tree ───────────────────────────────
 
 
-def get_tree(owner: str, repo: str, ref: str) -> list[dict[str, Any]]:
+def get_tree(
+    owner: str, repo: str, ref: str, token: Optional[str] = None
+) -> list[dict[str, Any]]:
     """Recursive file listing for a ref (branch name or commit SHA)."""
-    data = _gh_get(f"/repos/{owner}/{repo}/git/trees/{ref}", {"recursive": "1"})
+    data = _gh_get(
+        f"/repos/{owner}/{repo}/git/trees/{ref}",
+        {"recursive": "1"},
+        token=token,
+    )
     if not data:
         return []
     if not data.get("truncated"):
@@ -246,7 +316,9 @@ def get_tree(owner: str, repo: str, ref: str) -> list[dict[str, Any]]:
     pending_trees = [(ref, "")]
     while pending_trees:
         tree_ref, prefix = pending_trees.pop()
-        subtree = _gh_get(f"/repos/{owner}/{repo}/git/trees/{tree_ref}")
+        subtree = _gh_get(
+            f"/repos/{owner}/{repo}/git/trees/{tree_ref}", token=token
+        )
         if not subtree:
             raise RuntimeError(f"GitHub tree became unavailable while listing {owner}/{repo}")
         if subtree.get("truncated"):
@@ -284,11 +356,12 @@ def get_file_content(
     path: str,
     ref: Optional[str] = None,
     blob_sha: Optional[str] = None,
+    token: Optional[str] = None,
 ) -> Optional[str]:
     """Fetch text by immutable Git blob SHA, falling back to the Contents API."""
     if blob_sha:
         content = _decode_blob_content(
-            _gh_get(f"/repos/{owner}/{repo}/git/blobs/{blob_sha}")
+            _gh_get(f"/repos/{owner}/{repo}/git/blobs/{blob_sha}", token=token)
         )
         if content is not None:
             return content
@@ -297,12 +370,15 @@ def get_file_content(
     data = _gh_get(
         f"/repos/{owner}/{repo}/contents/{encoded_path}",
         {"ref": ref} if ref else None,
+        token=token,
     )
     if not data or data.get("type") != "file":
         return None
     return _decode_blob_content(data)
 
 
-def get_head_sha(owner: str, repo: str, branch: str) -> Optional[str]:
-    data = _gh_get(f"/repos/{owner}/{repo}/branches/{branch}")
+def get_head_sha(
+    owner: str, repo: str, branch: str, token: Optional[str] = None
+) -> Optional[str]:
+    data = _gh_get(f"/repos/{owner}/{repo}/branches/{branch}", token=token)
     return data["commit"]["sha"] if data else None

@@ -32,6 +32,14 @@ import indexer
 
 FRONTEND_URL = os.getenv("FRONTEND_URL", "http://localhost:3000")
 
+# Repository access is per user. The shared GitHub App installation is only a
+# fallback for deployments that explicitly opt in (useful before the frontend
+# starts sending personal tokens); by default an account without its own token
+# cannot list or index the installation's repositories.
+ALLOW_INSTALLATION_FALLBACK = os.getenv(
+    "GITHUB_ALLOW_INSTALLATION_FALLBACK", "0"
+).strip().lower() in {"1", "true", "yes", "on"}
+
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
@@ -48,6 +56,8 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Lets the browser read the reconnect flag on GitHub authorization errors.
+    expose_headers=["X-GitHub-Reconnect"],
 )
 
 # In-memory OAuth state store (single-process dev server): state -> redirect target.
@@ -66,6 +76,11 @@ class ChatRequest(BaseModel):
 class ConversationRequest(BaseModel):
     repo_id: Optional[str] = None
     title: str = Field(default="New conversation", max_length=200)
+
+
+class GitHubLinkRequest(BaseModel):
+    # GitHub OAuth token exposed by Supabase as ``session.provider_token``.
+    access_token: str = Field(min_length=20, max_length=255)
 
 
 def auth_profile_id(github_user_id: int) -> str:
@@ -158,22 +173,105 @@ def github_callback(code: str = Query(...), state: Optional[str] = None):
 
 @app.get("/api/auth/me")
 def me(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
+    account = db.get_github_account(user["id"])
     return {
         "user": db.get_profile(user["id"]),
         "provider": user["provider"],
-        "github": db.get_github_account(user["id"]),
+        # Never return stored tokens to the browser.
+        "github": (
+            {
+                "github_user_id": account.get("github_user_id"),
+                "github_username": account.get("github_username"),
+                "connected_at": account.get("connected_at"),
+                "has_repository_token": bool(account.get("access_token")),
+            }
+            if account
+            else None
+        ),
+    }
+
+
+@app.post("/api/auth/github/link")
+def link_github_account(
+    body: GitHubLinkRequest,
+    user: dict[str, Any] = Depends(current_user),
+) -> dict[str, Any]:
+    """Store the caller's GitHub OAuth token for their own repository access.
+
+    Supabase performs the sign-in and exposes the GitHub token as
+    ``session.provider_token``; the frontend posts it here once so the backend
+    can list and index that user's repositories instead of the shared app
+    installation.
+    """
+    try:
+        github_user = gh.get_authenticated_user(body.access_token)
+    except Exception as exc:
+        raise HTTPException(
+            status_code=401, detail=f"GitHub rejected the token: {exc}"
+        ) from exc
+
+    account = db.adopt_github_account(
+        user_id=user["id"],
+        github_user_id=github_user["id"],
+        github_username=github_user["login"],
+        access_token=body.access_token,
+    )
+    if account is None:
+        raise HTTPException(
+            status_code=409,
+            detail="That GitHub account is already connected to another user.",
+        )
+    return {
+        "linked": True,
+        "github_username": account.get("github_username"),
     }
 
 
 # ───────────────────────────── repositories ───────────────────────────────
 
 
+def personal_github_token(user: dict[str, Any]) -> Optional[str]:
+    """The caller's own GitHub token, or 403 when repository access needs one."""
+    account = db.get_github_account(user["id"]) or {}
+    token = account.get("access_token")
+    if token or ALLOW_INSTALLATION_FALLBACK:
+        return token
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Connect your GitHub account to access your own repositories. "
+            "Sign in with GitHub and allow repository access, then try again."
+        ),
+        headers={"X-GitHub-Reconnect": "1"},
+    )
+
+
 @app.post("/api/repos/sync")
 def sync_repos(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
-    """Import the repositories the GitHub App installation can access."""
+    """Import the repositories the signed-in user can access with their own token.
+
+    Accounts without a personal GitHub token are refused unless the deployment
+    opts into ``GITHUB_ALLOW_INSTALLATION_FALLBACK``.
+    """
+    user_token = personal_github_token(user)
+
     try:
-        repos = gh.list_installation_repositories()
+        if user_token:
+            repos = gh.list_user_repositories(user_token)
+            source = "user"
+        else:
+            repos = gh.list_installation_repositories()
+            source = "app_installation"
     except Exception as exc:
+        if "(401)" in str(exc):
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "Your GitHub authorization is no longer valid. "
+                    "Sign in again to reconnect your repositories."
+                ),
+                headers={"X-GitHub-Reconnect": "1"},
+            ) from exc
         raise HTTPException(status_code=502, detail=f"GitHub error: {exc}") from exc
 
     saved = [
@@ -187,7 +285,20 @@ def sync_repos(user: dict[str, Any] = Depends(current_user)) -> dict[str, Any]:
         )
         for r in repos
     ]
-    return {"count": len(saved), "repositories": saved}
+    # The user's own repository list is authoritative: drop rows for repos they
+    # no longer own (unshared, transferred or deleted), e.g. a collaborator's
+    # repo that an earlier sync imported.
+    removed = (
+        db.prune_repositories(user["id"], [r["github_repo_id"] for r in repos])
+        if source == "user"
+        else 0
+    )
+    return {
+        "count": len(saved),
+        "repositories": saved,
+        "source": source,
+        "removed": removed,
+    }
 
 
 @app.get("/api/repos")
@@ -212,6 +323,9 @@ def index_repo(
     user: dict[str, Any] = Depends(current_user),
 ) -> dict[str, Any]:
     owned_repo(repo_id, user)
+    # Indexing reads from GitHub, so it needs the caller's own token unless the
+    # deployment explicitly allows the shared installation.
+    personal_github_token(user)
     job_id = db.create_ingestion_job(repo_id)
     background.add_task(_safe_index, repo_id, job_id)
     return {"status": "started", "repo_id": repo_id, "job_id": job_id}

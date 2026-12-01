@@ -208,5 +208,32 @@ class IndexerTests(unittest.TestCase):
         )
 
 
+
+    def test_indexing_reads_github_with_the_owning_users_token(self):
+        with (
+            patch.object(indexer.db, "get_repository", return_value={
+                "owner": "example",
+                "name": "sample",
+                "default_branch": "main",
+                "user_id": "user-1",
+            }),
+            patch.object(indexer.db, "get_github_account", return_value={
+                "access_token": "user-token",
+            }),
+            patch.object(indexer.db, "update_ingestion_job"),
+            patch.object(indexer.db, "embedding_coverage", return_value={
+                "total_chunks": 0,
+                "embedded_chunks": 0,
+                "pending_chunks": 0,
+            }),
+            patch.object(indexer.gh, "get_head_sha", return_value="head") as head,
+            patch.object(indexer.gh, "get_tree", return_value=[]) as tree,
+        ):
+            stats = indexer.index_repository("repo", "job-1")
+
+        head.assert_called_once_with("example", "sample", "main", token="user-token")
+        tree.assert_called_once_with("example", "sample", "head", token="user-token")
+        self.assertEqual(stats["files"], 0)
+
 if __name__ == "__main__":
     unittest.main()

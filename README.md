@@ -38,13 +38,14 @@ Codebase-RAG-LangGraph-Agent/
 │       ├── 20240101_initial_tables.py   # 12 tables + pgvector + ivfflat index
 │       ├── 20240102_profiles_drop_auth_fk.py
 │       ├── 20240103_rls_policies.py      # RLS policies for the user-owned tables
-│       └── 20240104_code_structure.py    # parsed code map on repository_files
+│       ├── 20240104_code_structure.py    # parsed code map on repository_files
+│       └── 20240105_repositories_per_user.py  # unique (user_id, github_repo_id)
 ├── backend/
 │   ├── .env                     # DATABASE_URL, Gemini + GitHub credentials
 │   ├── requirements.txt
 │   ├── app.py                   # DB layer (CRUD for all 12 tables, vector search)
 │   ├── auth.py                  # Bearer-token verification (Supabase JWKS + session JWT)
-│   ├── github_auth.py           # OAuth + GitHub App installation tokens, trees, files
+│   ├── github_auth.py           # per-user OAuth reads (+ app fallback), read-only GETs
 │   ├── indexer.py               # repo → chunks → embeddings → pgvector
 │   ├── code_structure.py        # Tree-sitter code map (symbols, imports, calls, routes)
 │   ├── retrieval_intent.py      # regex rules for listing/file-content/path questions
@@ -89,8 +90,8 @@ existing repositories so their code maps are populated.
 | Table | Purpose |
 |-------|---------|
 | `profiles` | Local user profile (id is a UUID; one per GitHub account) |
-| `github_accounts` | GitHub identity + user access token |
-| `repositories` | Imported repositories and indexing metadata |
+| `github_accounts` | GitHub identity + that user's own access token (never returned by the API) |
+| `repositories` | Imported repositories and indexing metadata (unique per user) |
 | `repository_files` | Per-file metadata and parsed code structure |
 | `code_chunks` | Code chunks + `vector(768)` embeddings |
 | `ingestion_jobs` | Indexing progress/status |
@@ -197,6 +198,9 @@ GITHUB_REDIRECT_URI=http://localhost:8000/api/auth/github/callback
 GITHUB_APP_ID=...
 GITHUB_INSTALLATION_ID=...
 GITHUB_PRIVATE_KEY_PATH=./your-app.private-key.pem
+# Off by default: users without their own GitHub token cannot list/index the
+# installation's repositories. Set to 1 only for a single-user/local setup.
+GITHUB_ALLOW_INSTALLATION_FALLBACK=0
 
 FRONTEND_URL=http://localhost:3000
 
@@ -221,10 +225,35 @@ The GitHub App's callback must match `GITHUB_REDIRECT_URI` **exactly**. In parti
 OAuth login flow returns 404. Do not put the Supabase callback on the GitHub App; that URL
 belongs to the OAuth App whose Client ID/Secret you paste into Supabase.
 
-Give the GitHub App read access to **Contents**, **Metadata** and **Commit statuses**; the
-Supabase OAuth App needs the `read:user user:email` scopes. In Supabase, also set
+Give the GitHub App read access to **Contents**, **Metadata** and **Commit statuses**. The
+Supabase OAuth App needs `read:user user:email`, and the app requests `repo` at sign-in so the
+backend can list and index that user's own private repositories. In Supabase, also set
 **Authentication → URL Configuration → Site URL** to `FRONTEND_URL` and add
 `http://localhost:3000/**` to **Redirect URLs**.
+
+#### Whose repositories are indexed
+
+Each signed-in user connects their **own** GitHub account and indexes their **own**
+repositories:
+
+1. The browser signs in through Supabase, which exposes the GitHub OAuth token as
+   `session.provider_token`.
+2. The frontend posts that token once to `POST /api/auth/github/link`. The backend stores it in
+   `github_accounts` for the caller's `profiles.id` (`/api/auth/me` only reports
+   `has_repository_token`, never the token itself).
+3. `POST /api/repos/sync` lists repositories with that user's token
+   (`GET /user/repos?affiliation=owner`) and prunes rows for repos they no longer own — a
+   collaborator's repository someone else owns never appears. The indexer reads
+   trees/blobs/branches/commits with the same token. Ownership checks then scope every repo,
+   conversation and run to that user.
+4. `GITHUB_APP_*` / `GITHUB_INSTALLATION_ID` are **not** used for normal users: `sync` and
+   `index` answer `403` when the caller has no personal token, so nobody can see or index our
+   repositories. Set `GITHUB_ALLOW_INSTALLATION_FALLBACK=1` only for a single-user/local
+   deployment that still relies on the installation.
+
+Indexing is strictly **read-only**: `github_auth.py` exposes a single request helper that only
+issues `GET`, so no repository content, branch, commit or setting is ever modified. The `repo`
+OAuth scope is requested only because GitHub has no read-only scope for private repositories.
 
 ### Authentication
 
@@ -257,7 +286,8 @@ curl -H "Authorization: Bearer <token>" http://localhost:8000/api/repos
 | `GET` | `/api/auth/github/login` | Returns the GitHub consent URL |
 | `GET` | `/api/auth/github/callback` | Exchanges the code, upserts profile, redirects with `#token=` |
 | `GET` | `/api/auth/me` | Current profile + linked GitHub account |
-| `POST` | `/api/repos/sync` | Import repositories from the GitHub App installation |
+| `POST` | `/api/auth/github/link` | Store the caller's GitHub OAuth token for own-repository access |
+| `POST` | `/api/repos/sync` | Import the caller's own GitHub repositories (403 without a personal token) |
 | `GET` | `/api/repos` | List the caller's repositories (+ chunk counts) |
 | `GET` | `/api/repos/{id}` | Repository details, latest ingestion job, chunk count |
 | `POST` | `/api/repos/{id}/index` | Start indexing in the background |
@@ -296,6 +326,11 @@ NEXT_PUBLIC_SUPABASE_ANON_KEY=<anon public key>
    to **Site URL** / **Redirect URLs** (and your production origin later).
 4. Put the project's **anon public key** in `NEXT_PUBLIC_SUPABASE_ANON_KEY`.
 
+Sign-in requests the `repo` scope, so each user's private repositories can be indexed on their
+account. If the token is unavailable (scope declined), the backend refuses to list or index
+repositories for that user until they reconnect — it never falls back to the shared GitHub App
+installation unless `GITHUB_ALLOW_INSTALLATION_FALLBACK=1`.
+
 The UI uses `supabase.auth.signInWithOAuth({ provider: "github" })` (PKCE flow) and sends the
 resulting Supabase access token to the backend, which verifies it against Supabase's JWKS.
 Access tokens are refreshed automatically and retried once on `401`. If a refresh fails, the
@@ -307,7 +342,8 @@ Usage: **Sign in with GitHub** → **Sync** repositories → pick one → **Inde
 
 ## How indexing works
 
-1. Read the repository's default branch head SHA and recursive file tree via the GitHub API.
+1. Read the repository's default branch head SHA and recursive file tree via the GitHub API,
+   using the repository owner's stored OAuth token (read-only `GET` calls).
 2. Index readable text/source files across the repository, including hidden configs,
    lockfiles, generated/vendor directories, and unknown extensions. By default,
    `INDEX_MAX_FILES=0` and `INDEX_MAX_FILE_BYTES=0` mean no file-count or file-size

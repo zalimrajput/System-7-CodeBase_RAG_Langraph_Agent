@@ -234,6 +234,73 @@ def get_github_account(user_id: str) -> Optional[dict[str, Any]]:
     return fetch_one("SELECT * FROM github_accounts WHERE user_id = %s", (user_id,))
 
 
+def adopt_github_account(
+    user_id: str,
+    github_user_id: int,
+    github_username: Optional[str],
+    access_token: str,
+) -> Optional[dict[str, Any]]:
+    """Attach a GitHub account to ``user_id``, merging any legacy profile.
+
+    The backend OAuth callback keys profiles by ``uuid5("github:<id>")`` while
+    Supabase sign-in uses Supabase's own UUID for the same person, and
+    ``github_accounts.github_user_id`` is unique. When the account is already
+    linked to such a legacy profile, move its repositories, conversations and
+    runs to ``user_id`` and drop the now-empty profile instead of failing.
+
+    Returns ``None`` when the account belongs to a different user that cannot be
+    merged (the caller should answer 409). Safe under concurrent calls.
+    """
+    with db() as cur:
+        cur.execute(
+            "SELECT user_id FROM github_accounts WHERE github_user_id = %s",
+            (github_user_id,),
+        )
+        row = cur.fetchone()
+        previous_user_id = str(row["user_id"]) if row else None
+
+        if previous_user_id and previous_user_id != user_id:
+            # Drop legacy copies of repositories this account already has, then
+            # move the rest. Deleting a repository cascades to its chunks/jobs.
+            cur.execute(
+                """
+                DELETE FROM repositories
+                WHERE user_id = %s
+                  AND github_repo_id IN (
+                      SELECT github_repo_id FROM repositories WHERE user_id = %s
+                  )
+                """,
+                (previous_user_id, user_id),
+            )
+            for table in ("repositories", "conversations", "messages", "agent_runs"):
+                cur.execute(
+                    f"UPDATE {table} SET user_id = %s WHERE user_id = %s",
+                    (user_id, previous_user_id),
+                )
+            cur.execute(
+                "UPDATE github_accounts SET user_id = %s WHERE github_user_id = %s",
+                (user_id, github_user_id),
+            )
+            cur.execute("DELETE FROM profiles WHERE id = %s", (previous_user_id,))
+
+        cur.execute(
+            """
+            INSERT INTO github_accounts
+                (user_id, github_user_id, github_username, access_token, refresh_token, expires_at)
+            VALUES (%s, %s, %s, %s, NULL, NULL)
+            ON CONFLICT (github_user_id) DO UPDATE SET
+                access_token    = EXCLUDED.access_token,
+                github_username = EXCLUDED.github_username,
+                connected_at    = NOW()
+            WHERE github_accounts.user_id = EXCLUDED.user_id
+            RETURNING *
+            """,
+            (user_id, github_user_id, github_username, access_token),
+        )
+        row = cur.fetchone()
+        return dict(row) if row else None
+
+
 # ───────────────────────────── repositories ───────────────────────────────
 
 
@@ -249,7 +316,7 @@ def upsert_repository(
     sql = """
         INSERT INTO repositories (user_id, github_repo_id, name, owner, url, default_branch, indexed_commit_sha)
         VALUES (%s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (github_repo_id) DO UPDATE SET
+        ON CONFLICT (user_id, github_repo_id) DO UPDATE SET
             name               = EXCLUDED.name,
             owner              = EXCLUDED.owner,
             url                = EXCLUDED.url,
@@ -261,6 +328,32 @@ def upsert_repository(
     row = fetch_one(sql, (user_id, github_repo_id, name, owner, url, default_branch, indexed_commit_sha))
     assert row is not None
     return row
+
+
+def prune_repositories(user_id: str, keep_github_repo_ids: Iterable[int]) -> int:
+    """Delete the caller's repositories whose GitHub ids are no longer returned.
+
+    Keeps the repository list in sync with the account's own projects (a repo
+    that was unshared, transferred or deleted disappears from the list).
+    Returns the number of removed rows.
+    """
+    ids = sorted({int(repo_id) for repo_id in keep_github_repo_ids})
+    with db() as cur:
+        if ids:
+            cur.execute(
+                """
+                DELETE FROM repositories
+                WHERE user_id = %s AND github_repo_id NOT IN %s
+                RETURNING id
+                """,
+                (user_id, tuple(ids)),
+            )
+        else:
+            cur.execute(
+                "DELETE FROM repositories WHERE user_id = %s RETURNING id",
+                (user_id,),
+            )
+        return len(cur.fetchall())
 
 
 def list_repositories(user_id: str) -> list[dict[str, Any]]:

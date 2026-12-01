@@ -16,7 +16,14 @@ import {
   RefreshCw,
   Sparkles,
 } from "lucide-react";
-import { api, type IngestionJob, type Profile, type Repository, type Source } from "@/lib/api";
+import {
+  api,
+  ApiError,
+  type IngestionJob,
+  type Profile,
+  type Repository,
+  type Source,
+} from "@/lib/api";
 import { getSupabase, isSupabaseConfigured } from "@/lib/supabase";
 
 type ChatMessage = {
@@ -63,6 +70,7 @@ export default function Home() {
   const [input, setInput] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [needsGitHubReconnect, setNeedsGitHubReconnect] = useState(false);
   const bottomRef = useRef<HTMLDivElement | null>(null);
   const repoSelectionVersion = useRef(0);
   const selectedRepoIdRef = useRef<string | null>(null);
@@ -70,6 +78,24 @@ export default function Home() {
 
   const loadSession = useCallback(async () => {
     try {
+      // Supabase exposes the GitHub OAuth token (provider_token) after the
+      // redirect. Hand it to the backend once so repositories are listed and
+      // indexed with this user's own GitHub access.
+      const supabase = getSupabase();
+      const session = supabase
+        ? (await supabase.auth.getSession()).data.session
+        : null;
+      if (session?.provider_token) {
+        try {
+          await api.linkGitHub(session.provider_token);
+          setNeedsGitHubReconnect(false);
+        } catch (linkError) {
+          setError(
+            `Could not connect your GitHub repositories: ${(linkError as Error).message}`,
+          );
+        }
+      }
+
       const { user } = await api.me();
       setProfile(user);
       const { repositories } = await api.listRepos();
@@ -173,7 +199,9 @@ export default function Home() {
     setError(null);
     const { error: authError } = await supabase.auth.signInWithOAuth({
       provider: "github",
-      options: { redirectTo: window.location.origin },
+      // `repo` lets the backend read this user's private repositories (read-only
+      // GETs; indexing never writes to GitHub).
+      options: { redirectTo: window.location.origin, scopes: "repo" },
     });
     if (authError) setError(authError.message);
   };
@@ -182,6 +210,7 @@ export default function Home() {
     await getSupabase()?.auth.signOut();
     selectedRepoIdRef.current = null;
     repoSelectionVersion.current += 1;
+    setNeedsGitHubReconnect(false);
     setSignedIn(false);
     setProfile(null);
     setEmail(null);
@@ -194,6 +223,14 @@ export default function Home() {
     setConversationId(null);
   };
 
+  /** Show the GitHub reconnect prompt when the API reports a GitHub auth problem. */
+  const reportError = useCallback((err: unknown) => {
+    if (err instanceof ApiError && err.githubReconnect) {
+      setNeedsGitHubReconnect(true);
+    }
+    setError((err as Error).message);
+  }, []);
+
   const syncRepos = async () => {
     setBusy(true);
     setError(null);
@@ -201,8 +238,9 @@ export default function Home() {
       await api.syncRepos();
       const { repositories } = await api.listRepos();
       setRepos(repositories);
+      setNeedsGitHubReconnect(false);
     } catch (err) {
-      setError((err as Error).message);
+      reportError(err);
     } finally {
       setBusy(false);
     }
@@ -302,7 +340,7 @@ export default function Home() {
       });
       await pollJob(selectedRepo.id);
     } catch (err) {
-      setError((err as Error).message);
+      reportError(err);
     }
   };
 
@@ -495,6 +533,21 @@ export default function Home() {
           </div>
         </header>
 
+        {needsGitHubReconnect && (
+          <div
+            role="alert"
+            className="mx-4 mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/25 bg-amber-300/[0.07] px-4 py-3 text-xs text-amber-100 sm:mx-8"
+          >
+            <span>
+              Your GitHub authorization has expired or repository access was not granted, so
+              your repositories cannot be listed or indexed.
+            </span>
+            <button onClick={() => void signIn()} className="secondary-button">
+              <GitBranch size={13} />
+              Reconnect GitHub
+            </button>
+          </div>
+        )}
         {error && (
           <div className="mx-4 mt-4 rounded-xl border border-rose-400/20 bg-rose-400/[0.07] px-4 py-3 text-xs text-rose-200 sm:mx-8">
             {error}

@@ -78,6 +78,22 @@ async function clearLocalSession(): Promise<void> {
   }
 }
 
+/**
+ * Failed API call. `githubReconnect` marks the GitHub authorization problems the
+ * user has to fix by signing in with GitHub again (missing or revoked access).
+ */
+export class ApiError extends Error {
+  status: number;
+  githubReconnect: boolean;
+
+  constructor(message: string, status: number, githubReconnect = false) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.githubReconnect = githubReconnect;
+  }
+}
+
 async function request<T>(path: string, init?: RequestInit, allowRetry = true): Promise<T> {
   const token = await accessToken();
   const res = await fetch(`${API_URL}${path}`, {
@@ -90,7 +106,11 @@ async function request<T>(path: string, init?: RequestInit, allowRetry = true): 
     cache: "no-store",
   });
 
-  if (res.status === 401) {
+  // GitHub authorization failures also return 401/403, but they need a GitHub
+  // reconnect — not a fresh Supabase session and not a forced sign-out.
+  const githubReconnect = res.headers.get("X-GitHub-Reconnect") === "1";
+
+  if (res.status === 401 && !githubReconnect) {
     if (allowRetry && (await refreshSession())) {
       return request<T>(path, init, false);
     }
@@ -111,7 +131,7 @@ async function request<T>(path: string, init?: RequestInit, allowRetry = true): 
       payload && typeof payload === "object" && "detail" in payload
         ? String((payload as { detail: unknown }).detail)
         : `Request failed (${res.status})`;
-    throw new Error(detail);
+    throw new ApiError(detail, res.status, githubReconnect);
   }
   return payload as T;
 }
@@ -119,12 +139,30 @@ async function request<T>(path: string, init?: RequestInit, allowRetry = true): 
 export const api = {
   health: () => request<Health>("/api/health"),
 
-  me: () => request<{ user: Profile; provider: string }>("/api/auth/me"),
+  me: () =>
+    request<{
+      user: Profile;
+      provider: string;
+      github: {
+        github_username: string | null;
+        has_repository_token: boolean;
+      } | null;
+    }>("/api/auth/me"),
+
+  /** Store the GitHub OAuth token from Supabase so the backend reads *your* repos. */
+  linkGitHub: (accessToken: string) =>
+    request<{ linked: boolean; github_username: string | null }>("/api/auth/github/link", {
+      method: "POST",
+      body: JSON.stringify({ access_token: accessToken }),
+    }),
 
   syncRepos: () =>
-    request<{ count: number; repositories: Repository[] }>("/api/repos/sync", {
-      method: "POST",
-    }),
+    request<{
+      count: number;
+      repositories: Repository[];
+      source: "user" | "app_installation";
+      removed: number;
+    }>("/api/repos/sync", { method: "POST" }),
 
   listRepos: () => request<{ repositories: Repository[] }>("/api/repos"),
 
